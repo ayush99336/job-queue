@@ -1,18 +1,22 @@
 use std::{
     clone,
+    collections::HashMap,
     sync::{Arc, atomic::AtomicU64},
     time::Duration,
 };
 
 use axum::{
     Json,
-    extract::State,
+    extract::{Path, State, path},
+    http::StatusCode,
+    response::IntoResponse,
     routing::{get, post},
     serve,
 };
 use tokio::{
     net::TcpListener,
     sync::{
+        RwLock,
         mpsc::{self, Receiver},
         oneshot,
     },
@@ -21,6 +25,7 @@ use tokio::{
 struct AppState {
     sender: mpsc::Sender<Job>,
     next_job_id: Arc<AtomicU64>,
+    jobs: Arc<RwLock<HashMap<u64, Job>>>,
 }
 #[tokio::main]
 async fn main() {
@@ -29,14 +34,18 @@ async fn main() {
     let state = AppState {
         sender,
         next_job_id: Arc::new(AtomicU64::new(0)),
+        jobs: Arc::new(RwLock::new(HashMap::new())),
     };
+
+    let worker_state = state.clone();
     let app = axum::Router::new()
         .route("/health", get(health))
         .route("/jobs", post(create_job_req))
+        .route("/jobs/{id}", get(job_status))
         .with_state(state);
 
     tokio::spawn(async move {
-        while let Some(job) = receiver.recv().await {
+        while let Some(mut job) = receiver.recv().await {
             println!("worker received job {}", job.id);
 
             println!("processing job {}", job.id);
@@ -45,8 +54,10 @@ async fn main() {
                 JobKind::ImageResize => Duration::from_secs(2),
                 JobKind::ReportGeneration => Duration::from_secs(4),
             };
+            worker_state.jobs.write().await.insert(job.id, job);
             tokio::time::sleep(duration).await;
-            println!("completed job {}", job.id);
+
+            // println!("completed job {}", job.id);
         }
     });
 
@@ -56,20 +67,22 @@ async fn main() {
 async fn health() -> &'static str {
     "Healthy"
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum JobKind {
     Email,
     ImageResize,
     ReportGeneration,
 }
-#[derive(Debug)]
+
+#[derive(Debug, serde::Serialize, Clone)]
+#[serde(rename_all = "lowercase")]
 enum JobStatus {
     Queued,
     Running,
     Failed,
     Completed,
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Job {
     id: u64,
     kind: JobKind,
@@ -81,13 +94,16 @@ struct CreateJobRequest {
     kind: String,
     payload: String,
 }
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Serialize)]
 struct CreateJobResponse {
-    id: String,
+    id: u64,
     status: String,
 }
 
-async fn create_job_req(State(state): State<AppState>, Json(request): Json<CreateJobRequest>) {
+async fn create_job_req(
+    State(state): State<AppState>,
+    Json(request): Json<CreateJobRequest>,
+) -> Result<Json<CreateJobResponse>, axum::http::StatusCode> {
     // let (sender, reciever) = oneshot::channel::<Job>();
     println!("{request:#?}");
     let kind = match request.kind.as_str() {
@@ -95,7 +111,7 @@ async fn create_job_req(State(state): State<AppState>, Json(request): Json<Creat
         "image_resize" => JobKind::ImageResize,
         _ => {
             println!("Unknown job kind: {}", request.kind);
-            return;
+            return Err(axum::http::StatusCode::BAD_REQUEST);
         }
     };
 
@@ -108,5 +124,23 @@ async fn create_job_req(State(state): State<AppState>, Json(request): Json<Creat
         pay_load: request.payload,
         status: JobStatus::Queued,
     };
-    state.sender.send(job).await.unwrap();
+    state
+        .sender
+        .send(job)
+        .await
+        .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(CreateJobResponse {
+        id: id,
+        status: "queued".to_string(),
+    }))
+}
+async fn job_status(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<Json<JobStatus>, axum::http::StatusCode> {
+    let jobs = state.jobs.read().await;
+    if let Some(job) = jobs.get(&id) {
+        return Ok(Json(job.status.clone()));
+    }
+    return Err(axum::http::StatusCode::NOT_FOUND);
 }
