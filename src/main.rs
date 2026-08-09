@@ -1,7 +1,12 @@
-use std::time::Duration;
+use std::{
+    clone,
+    sync::{Arc, atomic::AtomicU64},
+    time::Duration,
+};
 
 use axum::{
     Json,
+    extract::State,
     routing::{get, post},
     serve,
 };
@@ -12,32 +17,23 @@ use tokio::{
         oneshot,
     },
 };
-
+#[derive(Clone)]
+struct AppState {
+    sender: mpsc::Sender<Job>,
+    next_job_id: Arc<AtomicU64>,
+}
 #[tokio::main]
 async fn main() {
+    let (sender, mut receiver) = mpsc::channel::<Job>(10);
+
+    let state = AppState {
+        sender,
+        next_job_id: Arc::new(AtomicU64::new(0)),
+    };
     let app = axum::Router::new()
         .route("/health", get(health))
-        .route("/jobs", post(create_job_req));
-    let job = Job {
-        id: 1,
-        kind: JobKind::Email,
-        pay_load: "Hello".to_string(),
-        status: JobStatus::Queued,
-    };
-    let job2 = Job {
-        id: 2,
-        kind: JobKind::ImageResize,
-        pay_load: "Hello".to_string(),
-        status: JobStatus::Queued,
-    };
-    let job3 = Job {
-        id: 3,
-        kind: JobKind::ReportGeneration,
-        pay_load: "Hello".to_string(),
-        status: JobStatus::Queued,
-    };
-    // println!("{job:#?}");
-    let (sender, mut receiver) = mpsc::channel::<Job>(10);
+        .route("/jobs", post(create_job_req))
+        .with_state(state);
 
     tokio::spawn(async move {
         while let Some(job) = receiver.recv().await {
@@ -53,16 +49,6 @@ async fn main() {
             println!("completed job {}", job.id);
         }
     });
-    sender.send(job).await.unwrap();
-    sender.send(job2).await.unwrap();
-    sender.send(job3).await.unwrap();
-
-    // sender.send(Job { id: 2 ,... }).await.unwrap();
-    // if let Some(job) = receiver.recv().await {
-    //     println!("worker received job: \n {job:#?}");
-    // }
-    //
-    //
 
     let listener = TcpListener::bind("0.0.0.0:3000").await.unwrap();
     serve(listener, app).await;
@@ -95,8 +81,13 @@ struct CreateJobRequest {
     kind: String,
     payload: String,
 }
+#[derive(Debug, serde::Deserialize)]
+struct CreateJobResponse {
+    id: String,
+    status: String,
+}
 
-async fn create_job_req(Json(request): Json<CreateJobRequest>) {
+async fn create_job_req(State(state): State<AppState>, Json(request): Json<CreateJobRequest>) {
     // let (sender, reciever) = oneshot::channel::<Job>();
     println!("{request:#?}");
     let kind = match request.kind.as_str() {
@@ -107,10 +98,15 @@ async fn create_job_req(Json(request): Json<CreateJobRequest>) {
             return;
         }
     };
+
+    let id = state
+        .next_job_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let job = Job {
-        id: 4, // temporary
+        id: id, // temporary
         kind,
         pay_load: request.payload,
         status: JobStatus::Queued,
     };
+    state.sender.send(job).await.unwrap();
 }
