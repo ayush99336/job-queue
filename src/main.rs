@@ -1,14 +1,23 @@
 use std::time::Duration;
 
-use axum::{Json, routing::get, serve};
+use axum::{
+    Json,
+    routing::{get, post},
+    serve,
+};
 use tokio::{
     net::TcpListener,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        mpsc::{self, Receiver},
+        oneshot,
+    },
 };
 
 #[tokio::main]
 async fn main() {
-    let app = axum::Router::new().route("/health", get(health));
+    let app = axum::Router::new()
+        .route("/health", get(health))
+        .route("/jobs", post(create_job_req));
     let job = Job {
         id: 1,
         kind: JobKind::Email,
@@ -17,13 +26,13 @@ async fn main() {
     };
     let job2 = Job {
         id: 2,
-        kind: JobKind::Email,
+        kind: JobKind::ImageResize,
         pay_load: "Hello".to_string(),
         status: JobStatus::Queued,
     };
     let job3 = Job {
         id: 3,
-        kind: JobKind::ImageResize,
+        kind: JobKind::ReportGeneration,
         pay_load: "Hello".to_string(),
         status: JobStatus::Queued,
     };
@@ -35,10 +44,10 @@ async fn main() {
             println!("worker received job {}", job.id);
 
             println!("processing job {}", job.id);
-            let duration = match job.kind {
+            let duration = match &job.kind {
                 JobKind::Email => Duration::from_millis(500),
                 JobKind::ImageResize => Duration::from_secs(2),
-                JobKind::ReportGeneration => Duration::from_secs(3),
+                JobKind::ReportGeneration => Duration::from_secs(4),
             };
             tokio::time::sleep(duration).await;
             println!("completed job {}", job.id);
@@ -80,4 +89,28 @@ struct Job {
     kind: JobKind,
     pay_load: String,
     status: JobStatus,
+}
+#[derive(Debug, serde::Deserialize)]
+struct CreateJobRequest {
+    kind: String,
+    payload: String,
+}
+
+async fn create_job_req(Json(request): Json<CreateJobRequest>) {
+    // let (sender, reciever) = oneshot::channel::<Job>();
+    println!("{request:#?}");
+    let kind = match request.kind.as_str() {
+        "email" => JobKind::Email,
+        "image_resize" => JobKind::ImageResize,
+        _ => {
+            println!("Unknown job kind: {}", request.kind);
+            return;
+        }
+    };
+    let job = Job {
+        id: 4, // temporary
+        kind,
+        pay_load: request.payload,
+        status: JobStatus::Queued,
+    };
 }
