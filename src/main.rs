@@ -75,10 +75,17 @@ async fn main() {
                     let mut jobs = job_state.jobs.write().await;
 
                     if let Some(stored_job) = jobs.get_mut(&job.id) {
-                        stored_job.status = JobStatus::Completed;
+                        if (stored_job.pay_load == "fail") {
+                            stored_job.status = JobStatus::Failed;
+                            stored_job.error_message =
+                                Some("Job failed due to invalid payload".to_string());
+                            println!("Failed job {}", job.id);
+                        } else {
+                            stored_job.status = JobStatus::Completed;
+                            println!("Completed job {}", job.id);
+                        }
                     }
                 }
-                println!("completed job {}", job.id);
             });
         }
     });
@@ -110,6 +117,7 @@ struct Job {
     kind: JobKind,
     pay_load: String,
     status: JobStatus,
+    error_message: Option<String>,
 }
 #[derive(Debug, serde::Deserialize)]
 struct CreateJobRequest {
@@ -144,6 +152,7 @@ async fn create_job_req(
         kind,
         pay_load: request.payload,
         status: JobStatus::Queued,
+        error_message: None,
     };
 
     {
