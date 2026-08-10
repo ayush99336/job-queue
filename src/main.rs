@@ -1,7 +1,10 @@
 use std::{
     clone,
     collections::HashMap,
-    sync::{Arc, atomic::AtomicU64},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -45,7 +48,7 @@ async fn main() {
         .with_state(state);
 
     tokio::spawn(async move {
-        while let Some(mut job) = receiver.recv().await {
+        while let Some(job) = receiver.recv().await {
             println!("worker received job {}", job.id);
 
             println!("processing job {}", job.id);
@@ -54,15 +57,27 @@ async fn main() {
                 JobKind::ImageResize => Duration::from_secs(2),
                 JobKind::ReportGeneration => Duration::from_secs(4),
             };
-            worker_state.jobs.write().await.insert(job.id, job);
-            tokio::time::sleep(duration).await;
+            {
+                let mut jobs = worker_state.jobs.write().await;
 
+                if let Some(stored_job) = jobs.get_mut(&job.id) {
+                    stored_job.status = JobStatus::Running;
+                }
+            }
+            tokio::time::sleep(duration).await;
+            {
+                let mut jobs = worker_state.jobs.write().await;
+
+                if let Some(stored_job) = jobs.get_mut(&job.id) {
+                    stored_job.status = JobStatus::Completed;
+                }
+            }
             // println!("completed job {}", job.id);
         }
     });
 
     let listener = TcpListener::bind("0.0.0.0:3000").await.unwrap();
-    serve(listener, app).await;
+    serve(listener, app).await.unwrap();
 }
 async fn health() -> &'static str {
     "Healthy"
@@ -109,21 +124,26 @@ async fn create_job_req(
     let kind = match request.kind.as_str() {
         "email" => JobKind::Email,
         "image_resize" => JobKind::ImageResize,
+        "report_generation" => JobKind::ReportGeneration,
         _ => {
             println!("Unknown job kind: {}", request.kind);
             return Err(axum::http::StatusCode::BAD_REQUEST);
         }
     };
 
-    let id = state
-        .next_job_id
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = state.next_job_id.fetch_add(1, Ordering::Relaxed);
     let job = Job {
-        id: id, // temporary
+        id,
         kind,
         pay_load: request.payload,
         status: JobStatus::Queued,
     };
+
+    {
+        let mut jobs = state.jobs.write().await;
+        jobs.insert(id, job.clone());
+    }
+
     state
         .sender
         .send(job)
@@ -140,6 +160,7 @@ async fn job_status(
 ) -> Result<Json<JobStatus>, axum::http::StatusCode> {
     let jobs = state.jobs.read().await;
     if let Some(job) = jobs.get(&id) {
+        // println!("Sending Job Status as : {} ", job.status.clone() as u8);
         return Ok(Json(job.status.clone()));
     }
     return Err(axum::http::StatusCode::NOT_FOUND);
