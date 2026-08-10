@@ -16,7 +16,7 @@ use axum::{
 use tokio::{
     net::TcpListener,
     sync::{
-        RwLock,
+        RwLock, Semaphore,
         mpsc::{self},
     },
 };
@@ -25,6 +25,7 @@ struct AppState {
     sender: mpsc::Sender<Job>,
     next_job_id: Arc<AtomicU64>,
     jobs: Arc<RwLock<HashMap<u64, Job>>>,
+    semaphore: Arc<Semaphore>,
 }
 #[tokio::main]
 async fn main() {
@@ -34,6 +35,7 @@ async fn main() {
         sender,
         next_job_id: Arc::new(AtomicU64::new(0)),
         jobs: Arc::new(RwLock::new(HashMap::new())),
+        semaphore: Arc::new(Semaphore::new(2)),
     };
 
     let worker_state = state.clone();
@@ -44,8 +46,15 @@ async fn main() {
         .with_state(state);
     tokio::spawn(async move {
         while let Some(job) = receiver.recv().await {
+            let permit = worker_state
+                .semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("Semaphore should not  be closed");
             let job_state = worker_state.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 println!("worker received job {}", job.id);
 
                 println!("processing job {}", job.id);
