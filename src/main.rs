@@ -1,5 +1,4 @@
 use std::{
-    clone,
     collections::HashMap,
     sync::{
         Arc,
@@ -10,9 +9,7 @@ use std::{
 
 use axum::{
     Json,
-    extract::{Path, State, path},
-    http::StatusCode,
-    response::IntoResponse,
+    extract::{Path, State},
     routing::{get, post},
     serve,
 };
@@ -20,8 +17,7 @@ use tokio::{
     net::TcpListener,
     sync::{
         RwLock,
-        mpsc::{self, Receiver},
-        oneshot,
+        mpsc::{self},
     },
 };
 #[derive(Clone)]
@@ -46,33 +42,35 @@ async fn main() {
         .route("/jobs", post(create_job_req))
         .route("/jobs/{id}", get(job_status))
         .with_state(state);
-
     tokio::spawn(async move {
         while let Some(job) = receiver.recv().await {
-            println!("worker received job {}", job.id);
+            let job_state = worker_state.clone();
+            tokio::spawn(async move {
+                println!("worker received job {}", job.id);
 
-            println!("processing job {}", job.id);
-            let duration = match &job.kind {
-                JobKind::Email => Duration::from_millis(500),
-                JobKind::ImageResize => Duration::from_secs(2),
-                JobKind::ReportGeneration => Duration::from_secs(4),
-            };
-            {
-                let mut jobs = worker_state.jobs.write().await;
+                println!("processing job {}", job.id);
+                let duration = match &job.kind {
+                    JobKind::Email => Duration::from_millis(500),
+                    JobKind::ImageResize => Duration::from_secs(2),
+                    JobKind::ReportGeneration => Duration::from_secs(4),
+                };
+                {
+                    let mut jobs = job_state.jobs.write().await;
 
-                if let Some(stored_job) = jobs.get_mut(&job.id) {
-                    stored_job.status = JobStatus::Running;
+                    if let Some(stored_job) = jobs.get_mut(&job.id) {
+                        stored_job.status = JobStatus::Running;
+                    }
                 }
-            }
-            tokio::time::sleep(duration).await;
-            {
-                let mut jobs = worker_state.jobs.write().await;
+                tokio::time::sleep(duration).await;
+                {
+                    let mut jobs = job_state.jobs.write().await;
 
-                if let Some(stored_job) = jobs.get_mut(&job.id) {
-                    stored_job.status = JobStatus::Completed;
+                    if let Some(stored_job) = jobs.get_mut(&job.id) {
+                        stored_job.status = JobStatus::Completed;
+                    }
                 }
-            }
-            // println!("completed job {}", job.id);
+                println!("completed job {}", job.id);
+            });
         }
     });
 
