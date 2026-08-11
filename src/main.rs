@@ -27,6 +27,7 @@ struct AppState {
     jobs: Arc<RwLock<HashMap<u64, Job>>>,
     semaphore: Arc<Semaphore>,
 }
+const MAX_ATTEMPTS: u32 = 3;
 #[tokio::main]
 async fn main() {
     let (sender, mut receiver) = mpsc::channel::<Job>(10);
@@ -61,13 +62,14 @@ async fn main() {
                 let duration = match &job.kind {
                     JobKind::Email => Duration::from_millis(500),
                     JobKind::ImageResize => Duration::from_secs(2),
-                    JobKind::ReportGeneration => Duration::from_secs(4),
+                    JobKind::ReportGeneration => Duration::from_secs(400),
                 };
                 {
                     let mut jobs = job_state.jobs.write().await;
 
                     if let Some(stored_job) = jobs.get_mut(&job.id) {
                         stored_job.status = JobStatus::Running;
+                        stored_job.attempt_count += 1;
                     }
                 }
                 tokio::time::sleep(duration).await;
@@ -75,7 +77,7 @@ async fn main() {
                     let mut jobs = job_state.jobs.write().await;
 
                     if let Some(stored_job) = jobs.get_mut(&job.id) {
-                        if (stored_job.pay_load == "fail") {
+                        if stored_job.pay_load == "fail" {
                             stored_job.status = JobStatus::Failed;
                             stored_job.error_message =
                                 Some("Job failed due to invalid payload".to_string());
@@ -118,6 +120,7 @@ struct Job {
     pay_load: String,
     status: JobStatus,
     error_message: Option<String>,
+    attempt_count: u32,
 }
 #[derive(Debug, serde::Deserialize)]
 struct CreateJobRequest {
@@ -128,6 +131,13 @@ struct CreateJobRequest {
 struct CreateJobResponse {
     id: u64,
     status: String,
+}
+#[derive(Debug, serde::Serialize)]
+struct JobStatusResponse {
+    id: u64,
+    status: JobStatus,
+    attempt_count: u32,
+    error_message: Option<String>,
 }
 
 async fn create_job_req(
@@ -153,6 +163,7 @@ async fn create_job_req(
         pay_load: request.payload,
         status: JobStatus::Queued,
         error_message: None,
+        attempt_count: 0,
     };
 
     {
@@ -173,11 +184,16 @@ async fn create_job_req(
 async fn job_status(
     State(state): State<AppState>,
     Path(id): Path<u64>,
-) -> Result<Json<JobStatus>, axum::http::StatusCode> {
+) -> Result<Json<JobStatusResponse>, axum::http::StatusCode> {
     let jobs = state.jobs.read().await;
     if let Some(job) = jobs.get(&id) {
         // println!("Sending Job Status as : {} ", job.status.clone() as u8);
-        return Ok(Json(job.status.clone()));
+        return Ok(Json(JobStatusResponse {
+            id: job.id,
+            status: job.status.clone(),
+            attempt_count: job.attempt_count,
+            error_message: job.error_message.clone(),
+        }));
     }
     return Err(axum::http::StatusCode::NOT_FOUND);
 }
