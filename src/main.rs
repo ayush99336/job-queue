@@ -56,13 +56,14 @@ async fn main() {
             let job_state = worker_state.clone();
             tokio::spawn(async move {
                 let _permit = permit;
+
                 println!("worker received job {}", job.id);
 
                 println!("processing job {}", job.id);
                 let duration = match &job.kind {
                     JobKind::Email => Duration::from_millis(500),
                     JobKind::ImageResize => Duration::from_secs(2),
-                    JobKind::ReportGeneration => Duration::from_secs(4),
+                    JobKind::ReportGeneration => Duration::from_secs(6),
                 };
                 {
                     let mut jobs = job_state.jobs.write().await;
@@ -72,7 +73,11 @@ async fn main() {
                         stored_job.attempt_count += 1;
                     }
                 }
-                tokio::time::sleep(duration).await;
+                if let Err(_) =
+                    tokio::time::timeout(Duration::from_secs(5), tokio::time::sleep(duration)).await
+                {
+                    println!("job {} timed out", job.id);
+                }
 
                 let retry_duration: Option<Duration> = {
                     let mut jobs = job_state.jobs.write().await;
