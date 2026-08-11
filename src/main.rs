@@ -62,7 +62,7 @@ async fn main() {
                 let duration = match &job.kind {
                     JobKind::Email => Duration::from_millis(500),
                     JobKind::ImageResize => Duration::from_secs(2),
-                    JobKind::ReportGeneration => Duration::from_secs(400),
+                    JobKind::ReportGeneration => Duration::from_secs(4),
                 };
                 {
                     let mut jobs = job_state.jobs.write().await;
@@ -73,18 +73,57 @@ async fn main() {
                     }
                 }
                 tokio::time::sleep(duration).await;
-                {
+
+                let retry_duration: Option<Duration> = {
                     let mut jobs = job_state.jobs.write().await;
 
-                    if let Some(stored_job) = jobs.get_mut(&job.id) {
-                        if stored_job.pay_load == "fail" {
-                            stored_job.status = JobStatus::Failed;
-                            stored_job.error_message =
-                                Some("Job failed due to invalid payload".to_string());
-                            println!("Failed job {}", job.id);
+                    let Some(stored_job) = jobs.get_mut(&job.id) else {
+                        println!("job {} was missing from the store", job.id);
+                        return;
+                    };
+
+                    if job.pay_load == "fail" {
+                        stored_job.error_message =
+                            Some("Job failed due to invalid payload".to_string());
+
+                        if stored_job.attempt_count < MAX_ATTEMPTS {
+                            stored_job.status = JobStatus::Queued;
+                            let retry_duration =
+                                Duration::from_secs(2_u64.pow(stored_job.attempt_count - 1));
+                            println!(
+                                "job {} failed on attempt {}; retrying in {:?}",
+                                job.id, stored_job.attempt_count, retry_duration
+                            );
+                            Some(retry_duration)
                         } else {
-                            stored_job.status = JobStatus::Completed;
-                            println!("Completed job {}", job.id);
+                            stored_job.status = JobStatus::Failed;
+                            println!(
+                                "job {} failed permanently after {} attempts",
+                                job.id, stored_job.attempt_count
+                            );
+                            None
+                        }
+                    } else {
+                        stored_job.status = JobStatus::Completed;
+                        println!("completed job {}", job.id);
+                        None
+                    }
+                };
+
+                if let Some(retry_duration) = retry_duration {
+                    let job_id = job.id;
+
+                    drop(_permit);
+                    tokio::time::sleep(retry_duration).await;
+
+                    if job_state.sender.send(job).await.is_err() {
+                        let mut jobs = job_state.jobs.write().await;
+
+                        if let Some(stored_job) = jobs.get_mut(&job_id) {
+                            stored_job.status = JobStatus::Failed;
+                            stored_job.error_message = Some(
+                                "Job could not be requeued because the worker stopped".to_string(),
+                            );
                         }
                     }
                 }
