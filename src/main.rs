@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     io::ErrorKind::TimedOut,
+    ptr::read,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -162,6 +163,7 @@ enum JobKind {
 #[derive(Debug, serde::Serialize, Clone)]
 #[serde(rename_all = "lowercase")]
 enum JobStatus {
+    Scheduled,
     Queued,
     Running,
     Failed,
@@ -180,6 +182,7 @@ struct Job {
 struct CreateJobRequest {
     kind: String,
     payload: String,
+    delay_seconds: Option<u64>,
 }
 #[derive(Debug, serde::Serialize)]
 struct CreateJobResponse {
@@ -199,7 +202,7 @@ async fn create_job_req(
     Json(request): Json<CreateJobRequest>,
 ) -> Result<Json<CreateJobResponse>, axum::http::StatusCode> {
     // let (sender, reciever) = oneshot::channel::<Job>();
-    println!("{request:#?}");
+    println!("Recieved request body: {request:#?}");
     let kind = match request.kind.as_str() {
         "email" => JobKind::Email,
         "image_resize" => JobKind::ImageResize,
@@ -211,11 +214,17 @@ async fn create_job_req(
     };
 
     let id = state.next_job_id.fetch_add(1, Ordering::Relaxed);
+    let delay_seconds = request.delay_seconds;
+    let status = if delay_seconds.is_some() {
+        JobStatus::Scheduled
+    } else {
+        JobStatus::Queued
+    };
     let job = Job {
         id,
         kind,
         pay_load: request.payload,
-        status: JobStatus::Queued,
+        status: status,
         error_message: None,
         attempt_count: 0,
     };
@@ -225,15 +234,33 @@ async fn create_job_req(
         jobs.insert(id, job.clone());
     }
 
-    state
-        .sender
-        .send(job)
-        .await
-        .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(CreateJobResponse {
-        id: id,
-        status: "queued".to_string(),
-    }))
+    if let Some(delay_seconds) = delay_seconds {
+        let sender = state.sender.clone();
+        tokio::spawn(async move {
+            println!(
+                "Scheduling job {} to run after {} seconds",
+                id, delay_seconds
+            );
+            tokio::time::sleep(Duration::from_secs(delay_seconds)).await;
+            if let Err(e) = sender.send(job).await {
+                println!("Failed to send scheduled job {}: {}", id, e);
+            }
+        });
+        Ok(Json(CreateJobResponse {
+            id: id,
+            status: "scheduled".to_string(),
+        }))
+    } else {
+        state
+            .sender
+            .send(job)
+            .await
+            .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?;
+        Ok(Json(CreateJobResponse {
+            id: id,
+            status: "queued".to_string(),
+        }))
+    }
 }
 async fn job_status(
     State(state): State<AppState>,
