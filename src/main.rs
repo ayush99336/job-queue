@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    io::ErrorKind::TimedOut,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -65,7 +66,10 @@ async fn main() {
                     JobKind::ImageResize => Duration::from_secs(2),
                     JobKind::ReportGeneration => Duration::from_secs(6),
                 };
+
                 {
+                    // Mark the job status to running and incrementing the attempt count
+
                     let mut jobs = job_state.jobs.write().await;
 
                     if let Some(stored_job) = jobs.get_mut(&job.id) {
@@ -73,23 +77,29 @@ async fn main() {
                         stored_job.attempt_count += 1;
                     }
                 }
-                if let Err(_) =
-                    tokio::time::timeout(Duration::from_secs(5), tokio::time::sleep(duration)).await
-                {
-                    println!("job {} timed out", job.id);
-                }
+                let timed_out =
+                    tokio::time::timeout(Duration::from_secs(5), tokio::time::sleep(duration))
+                        .await
+                        .is_err();
+                let failure_message = if timed_out {
+                    Some("Job timed out after 5 seconds")
+                } else if job.pay_load == "fail" {
+                    Some("Job failed due to invalid payload")
+                } else {
+                    None
+                };
 
                 let retry_duration: Option<Duration> = {
+                    //this block for updating the job status to completed or failed and returning the retry duration if needed
                     let mut jobs = job_state.jobs.write().await;
 
                     let Some(stored_job) = jobs.get_mut(&job.id) else {
                         println!("job {} was missing from the store", job.id);
                         return;
                     };
-
-                    if job.pay_load == "fail" {
-                        stored_job.error_message =
-                            Some("Job failed due to invalid payload".to_string());
+                    // here we check if fail then we will retry the job if the attempt count is less than MAX_ATTEMPTS else we will mark the job as failed
+                    if let Some(error_msg) = failure_message {
+                        stored_job.error_message = Some(error_msg.to_string());
 
                         if stored_job.attempt_count < MAX_ATTEMPTS {
                             stored_job.status = JobStatus::Queued;
